@@ -34,10 +34,18 @@
 #define INT2_CTL	0xA0	/* I/O port for second interrupt controller */
 #define INT2_MASK	0xA1	/* setting bits in this port disables ints */
 #define ENABLE          0x20	/* code used to re-enable after an interrupt */
+#elif defined(__AVR__)
+/* AVR processes share one address space; context is saved on their stacks. */
+#define NR_REGS            1
+#define INIT_PSW        0x80
+#define TASK_STACK_BYTES  96
+#define K_STACK_BYTES     96
 #endif
 
+#ifndef __AVR__
 #define TASK_STACK_BYTES 256	/* how many bytes for each task stack */
 #define K_STACK_BYTES    256	/* how many bytes for the kernel stack */
+#endif
 
 #define RET_REG            0	/* system call return codes go in this reg */
 #define IDLE            -999	/* 'cur_proc' = IDLE means nobody is running */

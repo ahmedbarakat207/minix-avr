@@ -55,13 +55,30 @@
 #include "glo.h"
 #include "proc.h"
 
+#ifdef __AVR__
+#include <avr/interrupt.h>
+#include <avr/io.h>
+#include <avr/pgmspace.h>
+#include "vfs.h"
+
+PRIVATE void avr_shell_start();
+PRIVATE void avr_shell_char();
+#endif
+
 #define NR_TTYS            1	/* how many terminals can system handle */
+#ifdef __AVR__
+#define TTY_IN_BYTES      64
+#define TTY_RAM_WORDS      1
+#define TTY_BUF_SIZE      32
+#define MAX_OVERRUN        8
+#else
 #define TTY_IN_BYTES     200	/* input queue size */
 #define TTY_RAM_WORDS    320	/* ram buffer size */
 #define TTY_BUF_SIZE     256	/* unit for copying to/from queues */
+#define MAX_OVERRUN       16
+#endif
 #define TAB_SIZE           8	/* distance between tabs */
 #define TAB_MASK          07	/* mask for tty_column when tabbing */
-#define MAX_OVERRUN       16	/* size of overrun input buffer */
 
 #define ERASE_CHAR      '\b'	/* default erase character */
 #define KILL_CHAR        '@'	/* default kill character */
@@ -95,7 +112,7 @@ PRIVATE struct tty_struct {
   char tty_esc_state;		/* 0=normal, 1 = ESC seen, 2 = ESC + x seen */
   char tty_echar;		/* first character following an ESC */
   int tty_attribute;		/* current attribute byte << 8 */
-  int (*tty_devstart)();	/* routine to start actual device output */
+  void (*tty_devstart)();	/* routine to start actual device output */
 
   /* Terminal parameters and status. */
   int tty_mode;			/* terminal mode set by IOCTL */
@@ -147,11 +164,14 @@ PRIVATE struct tty_struct {
 PRIVATE char tty_driver_buf[2*MAX_OVERRUN+2]; /* driver collects chars here */
 PRIVATE char tty_copy_buf[2*MAX_OVERRUN];  /* copy buf used to avoid races */
 PRIVATE char tty_buf[TTY_BUF_SIZE];	/* scratch buffer to/from user space */
+#ifdef i8088
 PRIVATE int shift1, shift2, capslock, numlock;	/* keep track of shift keys */
 PRIVATE int control, alt;	/* keep track of key statii */
 PUBLIC  int color;		/* 1 if console is color, 0 if it is mono */
-PUBLIC scan_code;		/* scan code for '=' saved by bootstrap */
+PUBLIC int scan_code;		/* scan code for '=' saved by bootstrap */
+#endif
 
+#ifdef i8088
 /* Scan codes to ASCII for unshifted keys */
 PRIVATE char unsh[] = {
  0,033,'1','2','3','4','5','6',        '7','8','9','0','-','=','\b','\t',
@@ -194,12 +214,37 @@ PRIVATE char m24[] = {
  '2','3',0207,0177,0271,014,0272,'\r', '\b','\n','\f',036,032,0273,0274,'/',
  0233,0234,0235,0236,0237,0275,0276,0277
 };
+#endif
+
+PRIVATE void tty_init();
+PRIVATE void do_charint();
+PRIVATE void in_char();
+PRIVATE void echo();
+PRIVATE int chuck();
+PRIVATE void do_read();
+PRIVATE int rd_chars();
+PRIVATE void finish();
+PRIVATE void do_write();
+PRIVATE void do_ioctl();
+PRIVATE void do_cancel();
+PRIVATE void tty_reply();
+PRIVATE void out_char();
+PRIVATE void flush();
+PRIVATE void console();
+PUBLIC int receive();
+PUBLIC int send();
+PUBLIC void cause_sig();
+PUBLIC void lock();
+PUBLIC void unlock();
+PUBLIC void interrupt();
+PUBLIC phys_bytes umap();
+PUBLIC int panic();
 
 
 /*===========================================================================*
  *				tty_task				     *
  *===========================================================================*/
-PUBLIC tty_task()
+PUBLIC void tty_task()
 {
 /* Main routine of the terminal task. */
 
@@ -207,6 +252,9 @@ PUBLIC tty_task()
   register struct tty_struct *tp;
 
   tty_init();			/* initialize */
+#ifdef __AVR__
+  avr_shell_start();
+#endif
   while (TRUE) {
 	receive(ANY, &tty_mess);
 	tp = &tty_struct[tty_mess.TTY_LINE];
@@ -227,7 +275,7 @@ PUBLIC tty_task()
 /*===========================================================================*
  *				do_charint				     *
  *===========================================================================*/
-PRIVATE do_charint(m_ptr)
+PRIVATE void do_charint(m_ptr)
 message *m_ptr;			/* message containing pointer to char(s) */
 {
 /* A character has been typed.  If a character is typed and the tty task is
@@ -280,7 +328,7 @@ message *m_ptr;			/* message containing pointer to char(s) */
 /*===========================================================================*
  *				in_char					     *
  *===========================================================================*/
-PRIVATE in_char(line, ch)
+PRIVATE void in_char(line, ch)
 int line;			/* line number on which char arrived */
 char ch;			/* scan code for character that arrived */
 {
@@ -288,19 +336,22 @@ char ch;			/* scan code for character that arrived */
 
   register struct tty_struct *tp;
   int mode, sig;
-  char make_break();
   tp = &tty_struct[line];	/* set 'tp' to point to proper struct */
+#ifdef i8088
   /* Function keys are temporarily being used for debug dumps. */
   if (ch >= F1 && ch <= F10) {	/* Check for function keys F1, F2, ... F10 */
 	func_key(ch);		/* process function key */
 	return;
   }
+#endif
   if (tp->tty_incount >= TTY_IN_BYTES) return;	/* no room, discard char */
   mode = tp->tty_mode & (RAW | CBREAK);
+#ifdef i8088
   if (tp->tty_makebreak)
 	ch = make_break(ch);	/* console give 2 ints/ch */
-  else
-	if (mode != RAW) ch &= 0177;	/* 7-bit chars except in raw mode */
+#else
+  if (mode != RAW) ch &= 0177;	/* 7-bit chars except in raw mode */
+#endif
   if (ch == 0) return;
 
   /* Processing for COOKED and CBREAK mode contains special checks. */
@@ -448,7 +499,7 @@ char ch;			/* scan code of key just struck or released */
 /*===========================================================================*
  *				echo					     *
  *===========================================================================*/
-PRIVATE echo(tp, c)
+PRIVATE void echo(tp, c)
 register struct tty_struct *tp;	/* terminal on which to echo */
 register char c;		/* character to echo */
 {
@@ -486,7 +537,7 @@ register struct tty_struct *tp;	/* from which tty should chars be removed */
 /*===========================================================================*
  *				do_read					     *
  *===========================================================================*/
-PRIVATE do_read(tp, m_ptr)
+PRIVATE void do_read(tp, m_ptr)
 register struct tty_struct *tp;	/* pointer to tty struct */
 message *m_ptr;			/* pointer to message sent to the task */
 {
@@ -526,7 +577,10 @@ register struct tty_struct *tp;	/* pointer to terminal to read from */
 
   int cooked, ct, user_ct, buf_ct, cum, enough, eot_seen;
   vir_bytes in_vir, left;
-  phys_bytes user_phys, tty_phys;
+  phys_bytes user_phys;
+#ifndef __AVR__
+  phys_bytes tty_phys;
+#endif
   char ch, *tty_ptr;
   struct proc *rp;
   extern phys_bytes umap();
@@ -537,7 +591,9 @@ register struct tty_struct *tp;	/* pointer to terminal to read from */
   in_vir = (vir_bytes) tp-> tty_in_vir;
   left = (vir_bytes) tp->tty_inleft;
   if ( (user_phys = umap(rp, D, in_vir, left)) == 0) return(E_BAD_ADDR);
+#ifndef __AVR__
   tty_phys = umap(proc_addr(TTY), D, (vir_bytes) tty_buf, TTY_BUF_SIZE);
+#endif
   cum = 0;
   enough = 0;
   eot_seen = 0;
@@ -570,7 +626,16 @@ register struct tty_struct *tp;	/* pointer to terminal to read from */
 	 * the driver's tables and must be counted there.
 	 */
 	user_ct = (eot_seen ? ct - 1 : ct);	/* bytes to copy to user */
+#ifdef __AVR__
+	{
+		char *src = tty_buf;
+		char *dst = (char *)(unsigned int)user_phys;
+		int copy_count = user_ct;
+		while (copy_count-- > 0) *dst++ = *src++;
+	}
+#else
 	phys_copy(tty_phys, user_phys, (phys_bytes) user_ct);
+#endif
 	user_phys += user_ct;
 	cum += user_ct;
 	tp->tty_inleft -= ct;
@@ -586,7 +651,7 @@ register struct tty_struct *tp;	/* pointer to terminal to read from */
 /*===========================================================================*
  *				finish					     *
  *===========================================================================*/
-PRIVATE finish(tp, code)
+PRIVATE void finish(tp, code)
 register struct tty_struct *tp;	/* pointer to tty struct */
 int code;			/* reply code */
 {
@@ -607,7 +672,7 @@ int code;			/* reply code */
 /*===========================================================================*
  *				do_write				     *
  *===========================================================================*/
-PRIVATE do_write(tp, m_ptr)
+PRIVATE void do_write(tp, m_ptr)
 register struct tty_struct *tp;	/* pointer to tty struct */
 message *m_ptr;			/* pointer to message sent to the task */
 {
@@ -643,7 +708,7 @@ message *m_ptr;			/* pointer to message sent to the task */
 /*===========================================================================*
  *				do_ioctl				     *
  *===========================================================================*/
-PRIVATE do_ioctl(tp, m_ptr)
+PRIVATE void do_ioctl(tp, m_ptr)
 register struct tty_struct *tp;	/* pointer to tty_struct */
 message *m_ptr;			/* pointer to message sent to task */
 {
@@ -703,7 +768,7 @@ message *m_ptr;			/* pointer to message sent to task */
 /*===========================================================================*
  *				do_cancel				     *
  *===========================================================================*/
-PRIVATE do_cancel(tp, m_ptr)
+PRIVATE void do_cancel(tp, m_ptr)
 register struct tty_struct *tp;	/* pointer to tty_struct */
 message *m_ptr;			/* pointer to message sent to task */
 {
@@ -732,7 +797,7 @@ message *m_ptr;			/* pointer to message sent to task */
 /*===========================================================================*
  *				tty_reply				     *
  *===========================================================================*/
-PRIVATE tty_reply(code, replyee, proc_nr, status, extra, other)
+PRIVATE void tty_reply(code, replyee, proc_nr, status, extra, other)
 int code;			/* TASK_REPLY or REVIVE */
 int replyee;			/* destination address for the reply */
 int proc_nr;			/* to whom should the reply go? */
@@ -1234,5 +1299,240 @@ char ch;			/* scan code for a function key */
 
   if (ch == F1) p_dmp();	/* print process table */
   if (ch == F2) map_dmp();	/* print memory map */
+}
+#elif defined(__AVR__)
+PRIVATE char avr_shell_line[32];
+PRIVATE unsigned char avr_shell_length;
+PRIVATE unsigned char avr_shell_overflow;
+PRIVATE unsigned char avr_shell_skip_lf;
+PRIVATE unsigned char avr_shell_cwd;
+PRIVATE char *avr_shell_argv[8];
+PRIVATE char avr_shell_path[AVR_VFS_PATH_SIZE];
+
+PRIVATE void tty_init()
+{
+  struct tty_struct *tp = &tty_struct[0];
+  unsigned int ubrr;
+
+  tp->tty_inhead = tp->tty_inqueue;
+  tp->tty_intail = tp->tty_inqueue;
+  tp->tty_mode = CRMOD | XTABS | ECHO;
+  tp->tty_devstart = console;
+  tp->tty_erase = ERASE_CHAR;
+  tp->tty_kill = KILL_CHAR;
+  tp->tty_intr = INTR_CHAR;
+  tp->tty_quit = QUIT_CHAR;
+  tp->tty_xon = XON_CHAR;
+  tp->tty_xoff = XOFF_CHAR;
+  tp->tty_eof = EOT_CHAR;
+  tp->tty_makebreak = ONE_INT;
+  tp->tty_inhibited = RUNNING;
+  tp->tty_waiting = NOT_WAITING;
+  tty_driver_buf[0] = 0;
+  tty_driver_buf[1] = MAX_OVERRUN;
+
+#ifndef F_CPU
+#define F_CPU 16000000UL
+#endif
+#ifndef BAUD
+#define BAUD 9600UL
+#endif
+  ubrr = (unsigned int)((F_CPU / (16UL * BAUD)) - 1UL);
+  UBRR0H = (unsigned char)(ubrr >> 8);
+  UBRR0L = (unsigned char)ubrr;
+  UCSR0B = (1 << RXEN0) | (1 << TXEN0) | (1 << RXCIE0);
+  UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+}
+
+PRIVATE void uart_putc(char c)
+{
+  while (!(UCSR0A & (1 << UDRE0)))
+	;
+  UDR0 = (unsigned char)c;
+}
+
+PRIVATE void avr_shell_print(text)
+const char *text;
+{
+  while (*text != '\0') uart_putc(*text++);
+}
+
+PRIVATE void avr_shell_print_flash(text)
+PGM_P text;
+{
+  char c;
+
+  while ((c = pgm_read_byte(text++)) != '\0') uart_putc(c);
+}
+
+PRIVATE int avr_shell_equals(left, right)
+const char *left;
+PGM_P right;
+{
+  char c;
+
+  while (*left != '\0') {
+	c = pgm_read_byte(right++);
+	if (*left++ != c) return(0);
+  }
+  return(pgm_read_byte(right) == '\0');
+}
+
+PRIVATE void avr_shell_prompt()
+{
+  if (avr_vfs_path(avr_shell_cwd, avr_shell_path,
+		   sizeof(avr_shell_path)) != 0)
+	avr_shell_path[0] = '\0';
+  avr_shell_print_flash(PSTR("minix-avr:"));
+  avr_shell_print(avr_shell_path);
+  avr_shell_print_flash(PSTR("$ "));
+}
+
+PRIVATE void avr_shell_run()
+{
+  char *p;
+  int argc, node;
+
+  avr_shell_line[avr_shell_length] = '\0';
+  if (avr_shell_overflow) {
+	avr_shell_print_flash(PSTR("line too long\r\n"));
+	return;
+  }
+  p = avr_shell_line;
+  argc = 0;
+  while (*p != '\0') {
+	while (*p == ' ') p++;
+	if (*p == '\0') break;
+	if (argc == sizeof(avr_shell_argv) / sizeof(avr_shell_argv[0])) {
+		avr_shell_print_flash(PSTR("too many arguments\r\n"));
+		return;
+	}
+	avr_shell_argv[argc++] = p;
+	while (*p != '\0' && *p != ' ') p++;
+	if (*p != '\0') *p++ = '\0';
+  }
+  if (argc == 0) return;
+
+  if (avr_shell_equals(avr_shell_argv[0], PSTR("cd"))) {
+	if (argc > 2) {
+		avr_shell_print_flash(PSTR("cd: too many arguments\r\n"));
+		return;
+	}
+	node = avr_vfs_lookup(avr_shell_cwd,
+			      argc == 1 ? "/" : avr_shell_argv[1]);
+	if (node < 0) {
+		avr_shell_print_flash(PSTR("cd: directory not found\r\n"));
+	} else if (avr_vfs_type((unsigned char)node) != AVR_VFS_DIRECTORY) {
+		avr_shell_print_flash(PSTR("cd: not a directory\r\n"));
+	} else {
+		avr_shell_cwd = (unsigned char)node;
+	}
+  } else {
+	avr_busybox_run(argc, avr_shell_argv, avr_shell_cwd);
+  }
+}
+
+PRIVATE void avr_shell_start()
+{
+  avr_shell_cwd = AVR_VFS_ROOT;
+  avr_vfs_mount();
+  avr_shell_print_flash(PSTR("MINIX 1 AVR flash VFS\r\n"));
+  avr_shell_print_flash(PSTR("Applets: ls cat pwd echo uname rm mv cp touch mkdir rmdir mkfs df vi\r\n"));
+  if (!avr_vfs_storage_ready())
+	avr_shell_print_flash(PSTR("Flash FS unformatted; run mkfs --yes for /tmp\r\n"));
+  else
+	avr_shell_print_flash(PSTR("Writable flash filesystem mounted at /tmp\r\n"));
+  avr_shell_prompt();
+}
+
+PRIVATE void avr_shell_char(ch)
+char ch;
+{
+  if (ch == '\n' && avr_shell_skip_lf) {
+	avr_shell_skip_lf = 0;
+	return;
+  }
+  avr_shell_skip_lf = 0;
+  if (avr_busybox_vi_active()) {
+	if (ch == '\r' || ch == '\n')
+		avr_shell_skip_lf = (ch == '\r');
+	avr_busybox_vi_char(ch);
+	if (!avr_busybox_vi_active()) {
+		avr_shell_length = 0;
+		avr_shell_overflow = 0;
+		avr_shell_prompt();
+	}
+	return;
+  }
+  if (ch == '\r' || ch == '\n') {
+	avr_shell_skip_lf = (ch == '\r');
+	uart_putc('\r');
+	uart_putc('\n');
+	avr_shell_run();
+	avr_shell_length = 0;
+	avr_shell_overflow = 0;
+	if (!avr_busybox_vi_active()) avr_shell_prompt();
+  } else if (ch == '\b') {
+	if (avr_shell_length > 0) {
+		avr_shell_length--;
+		uart_putc('\b');
+		uart_putc(' ');
+		uart_putc('\b');
+	}
+	avr_shell_overflow = 0;
+  } else if (ch >= ' ' && ch <= '~') {
+	if (avr_shell_length < sizeof(avr_shell_line) - 1) {
+		avr_shell_line[avr_shell_length++] = ch;
+	} else {
+		avr_shell_overflow = 1;
+	}
+	uart_putc(ch);
+  }
+}
+
+PRIVATE void out_char(tp, c)
+struct tty_struct *tp;
+char c;
+{
+  if (c == '\n' && (tp->tty_mode & CRMOD))
+	uart_putc('\r');
+  uart_putc(c);
+}
+
+PRIVATE void flush(tp)
+struct tty_struct *tp;
+{
+  (void)tp;
+}
+
+PRIVATE void console(tp)
+struct tty_struct *tp;
+{
+  char *src = (char *)(unsigned int)tp->tty_phys;
+  int sent = 0;
+
+  while (tp->tty_outleft > 0 && tp->tty_inhibited == RUNNING) {
+	out_char(tp, *src++);
+	tp->tty_outleft--;
+	sent++;
+  }
+  tp->tty_phys += sent;
+  tp->tty_cum += sent;
+  if (tp->tty_outleft == 0) finish(tp, tp->tty_cum);
+}
+
+PUBLIC int putc(c)
+char c;
+{
+  out_char(&tty_struct[0], c);
+  return((unsigned char)c);
+}
+
+ISR(USART_RX_vect)
+{
+  char c = (char)UDR0;
+
+  /* The AVR image routes console input to its built-in applet layer. */
+  avr_shell_char(c);
 }
 #endif

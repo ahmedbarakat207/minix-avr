@@ -17,4 +17,14 @@ struct sig_info {
   int signo;			/* sig number at end of stack */
   struct pc_psw sigpcpsw;
 };
+#elif defined(__AVR__)
+struct pc_psw {
+  void (*pc)();
+  unsigned psw;
+};
+
+struct sig_info {
+  int signo;
+  struct pc_psw sigpcpsw;
+};
 #endif

@@ -6,12 +6,16 @@
  */
 
 EXTERN struct proc {
+#ifndef __AVR__
   int p_reg[NR_REGS];		/* process' registers */
+#endif
   int *p_sp;			/* stack pointer */
   struct pc_psw p_pcpsw;		/* pc and psw as pushed by interrupt */
   int p_flags;			/* P_SLOT_FREE, SENDING, RECEIVING, etc. */
+#ifndef __AVR__
   struct mem_map p_map[NR_SEGS];/* memory map */
   int *p_splimit;		/* lowest legal stack value */
+#endif
   int p_pid;			/* process id passed in from MM */
 
   real_time user_time;		/* user time in ticks */
@@ -43,5 +47,10 @@ EXTERN struct proc *bill_ptr;	/* ptr to process to bill for clock ticks */
 EXTERN struct proc *rdy_head[NQ];	/* pointers to ready list headers */
 EXTERN struct proc *rdy_tail[NQ];	/* pointers to ready list tails */
 
+#ifndef __AVR__
 EXTERN unsigned busy_map;		/* bit map of busy tasks */
 EXTERN message *task_mess[NR_TASKS+1];	/* ptrs to messages for busy tasks */
+#else
+EXTERN unsigned char busy_map;		/* pending interrupt task mask */
+EXTERN message *task_mess[NR_TASKS+1];
+#endif

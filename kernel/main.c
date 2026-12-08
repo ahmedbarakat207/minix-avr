@@ -20,6 +20,169 @@
 #include "glo.h"
 #include "proc.h"
 
+#ifdef __AVR__
+#include <avr/interrupt.h>
+#include <avr/io.h>
+#include <avr/sleep.h>
+#include <stdint.h>
+
+extern void (*task[])();
+extern void avr_switch(int **old_sp, int *new_sp);
+PUBLIC void pick_proc();
+PUBLIC void ready();
+PUBLIC void avr_task_bootstrap();
+
+static uint8_t tty_stack[192];
+static uint8_t clock_stack[128];
+static uint8_t sys_stack[128];
+static uint8_t idle_stack[128];
+
+static void early_putc(char c)
+{
+  while (!(UCSR0A & (1 << UDRE0)))
+	;
+  UDR0 = (uint8_t)c;
+}
+
+static int *make_stack(uint8_t *stack, uint16_t size)
+{
+  uint8_t *sp = stack + size;
+  uint16_t pc = (uint16_t)(uintptr_t)avr_task_bootstrap;
+  uint8_t i;
+
+  *--sp = (uint8_t)pc;
+  *--sp = (uint8_t)(pc >> 8);
+  *--sp = 0x80;
+  for (i = 0; i < 18; i++)
+	*--sp = 0;
+  return((int *)(sp - 1));
+}
+
+static void avr_idle_task()
+{
+  struct proc *idle = proc_addr(HARDWARE);
+
+  for (;;) {
+	cli();
+	if (rdy_head[TASK_Q] != NIL_PROC ||
+	    rdy_head[SERVER_Q] != NIL_PROC ||
+	    rdy_head[USER_Q] != NIL_PROC) {
+		pick_proc();
+		sei();
+		if (proc_ptr != idle)
+			avr_switch(&idle->p_sp, proc_ptr->p_sp);
+	} else {
+		if (rdy_head[TASK_Q] == NIL_PROC &&
+		    rdy_head[SERVER_Q] == NIL_PROC &&
+		    rdy_head[USER_Q] == NIL_PROC) {
+			sleep_enable();
+			sei();
+			sleep_cpu();
+			sleep_disable();
+		} else {
+			sei();
+		}
+	}
+  }
+}
+
+PUBLIC void avr_task_bootstrap()
+{
+  void (*entry)() = proc_ptr->p_pcpsw.pc;
+  entry();
+  cli();
+  for (;;)
+	;
+}
+
+PUBLIC int main()
+{
+  struct proc *rp;
+  int i;
+
+  cli();
+  UBRR0H = 0;
+  UBRR0L = (uint8_t)((F_CPU / (16UL * 9600UL)) - 1UL);
+  UCSR0B = (1 << TXEN0);
+  UCSR0C = (1 << UCSZ01) | (1 << UCSZ00);
+  early_putc('\r');
+  early_putc('\n');
+  early_putc('M');
+  early_putc('I');
+  early_putc('N');
+  early_putc('I');
+  early_putc('X');
+  early_putc(' ');
+  early_putc('1');
+  early_putc(' ');
+  early_putc('A');
+  early_putc('V');
+  early_putc('R');
+  early_putc('\r');
+  early_putc('\n');
+
+  for (i = 0; i < NQ; i++) {
+	rdy_head[i] = NIL_PROC;
+	rdy_tail[i] = NIL_PROC;
+  }
+  for (i = 0; i < NR_TASKS + NR_PROCS; i++) {
+	rp = &proc[i];
+	rp->p_flags = P_SLOT_FREE;
+	rp->p_callerq = NIL_PROC;
+	rp->p_sendlink = NIL_PROC;
+	rp->p_messbuf = NIL_MESS;
+	rp->p_nextready = NIL_PROC;
+	rp->p_getfrom = ANY;
+  }
+
+  if (task[1] != 0) {
+	rp = &proc[1];
+	rp->p_pcpsw.pc = task[1];
+	rp->p_flags = 0;
+	rp->p_sp = make_stack(tty_stack, sizeof(tty_stack));
+	ready(rp);
+  }
+  if (task[5] != 0) {
+	rp = &proc[5];
+	rp->p_pcpsw.pc = task[5];
+	rp->p_flags = 0;
+	rp->p_sp = make_stack(clock_stack, sizeof(clock_stack));
+	ready(rp);
+  }
+  if (task[6] != 0) {
+	rp = &proc[6];
+	rp->p_pcpsw.pc = task[6];
+	rp->p_flags = 0;
+	rp->p_sp = make_stack(sys_stack, sizeof(sys_stack));
+	ready(rp);
+  }
+
+  rp = proc_addr(HARDWARE);
+  rp->p_pcpsw.pc = avr_idle_task;
+  rp->p_flags = 0;
+  rp->p_sp = make_stack(idle_stack, sizeof(idle_stack));
+  cur_proc = IDLE;
+  proc_ptr = rp;
+  bill_ptr = rp;
+  pick_proc();
+  avr_switch((int **)0, proc_ptr->p_sp);
+  for (;;)
+	;
+}
+
+PUBLIC int panic(s, n)
+char *s;
+int n;
+{
+  (void)s;
+  (void)n;
+  cli();
+  for (;;)
+	;
+}
+
+#else
+
 #define SAFETY             8	/* margin of safety for stack overflow (ints)*/
 #define VERY_BIG       39328	/* must be bigger than kernel size (clicks) */
 #define BASE            1536	/* address where MINIX starts in memory */
@@ -233,4 +396,6 @@ phys_clicks base_click;		/* click where kernel sits in memory */
   phys_b += u;
   phys_copy(phys_b, (phys_bytes) 4*vec_nr, (phys_bytes) 4);
 }
+#endif
+
 #endif

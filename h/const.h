@@ -23,7 +23,11 @@
 #define MINOR	           0	/* minor device = (dev>>MINOR) & 0377 */
 
 #define NR_TASKS           8	/* number of tasks in the transfer vector */
+#ifdef __AVR__
+#define NR_PROCS           3	/* MM, FS and INIT; no forked user slots */
+#else
 #define NR_PROCS          16	/* number of slots in proc table */
+#endif
 #define NR_SEGS            3	/* # segments per process */
 #define T                  0	/* proc[i].mem_map[T] is for text */
 #define D                  1	/* proc[i].mem_map[D] is for data */

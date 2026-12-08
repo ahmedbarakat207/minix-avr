@@ -36,6 +36,11 @@
 #include "glo.h"
 #include "proc.h"
 
+#ifdef __AVR__
+#include <avr/interrupt.h>
+#include <avr/io.h>
+#endif
+
 /* Constant definitions. */
 #define MILLISEC         100	/* how often to call the scheduler (msec) */
 #define SCHED_RATE (MILLISEC*HZ/1000)	/* number of ticks per schedule */
@@ -54,10 +59,23 @@ PRIVATE struct proc *prev_ptr;	/* last user process run by clock task */
 PRIVATE message mc;		/* message buffer for both input and output */
 PRIVATE int (*watch_dog[NR_TASKS+1])();	/* watch_dog functions to call */
 
+PRIVATE void do_setalarm();
+PRIVATE void do_get_time();
+PRIVATE void do_set_time();
+PRIVATE void do_clocktick();
+PRIVATE void accounting();
+PRIVATE void init_clock();
+PUBLIC int receive();
+PUBLIC int send();
+PUBLIC void cause_sig();
+PUBLIC void sched();
+PUBLIC int panic();
+PUBLIC void interrupt();
+
 /*===========================================================================*
  *				clock_task				     *
  *===========================================================================*/
-PUBLIC clock_task()
+PUBLIC void clock_task()
 {
 /* Main program of clock task.  It determines which of the 4 possible
  * calls this is by looking at 'mc.m_type'.   Then it dispatches.
@@ -90,7 +108,7 @@ PUBLIC clock_task()
 /*===========================================================================*
  *				do_setalarm				     *
  *===========================================================================*/
-PRIVATE do_setalarm(m_ptr)
+PRIVATE void do_setalarm(m_ptr)
 message *m_ptr;			/* pointer to request message */
 {
 /* A process wants an alarm signal or a task wants a given watch_dog function
@@ -123,7 +141,7 @@ message *m_ptr;			/* pointer to request message */
 /*===========================================================================*
  *				do_get_time				     *
  *===========================================================================*/
-PRIVATE do_get_time()
+PRIVATE void do_get_time()
 {
 /* Get and return the current clock time in ticks. */
 
@@ -135,7 +153,7 @@ PRIVATE do_get_time()
 /*===========================================================================*
  *				do_set_time				     *
  *===========================================================================*/
-PRIVATE do_set_time(m_ptr)
+PRIVATE void do_set_time(m_ptr)
 message *m_ptr;			/* pointer to request message */
 {
 /* Set the real time clock.  Only the superuser can use this call. */
@@ -147,13 +165,15 @@ message *m_ptr;			/* pointer to request message */
 /*===========================================================================*
  *				do_clocktick				     *
  *===========================================================================*/
-PRIVATE do_clocktick()
+PRIVATE void do_clocktick()
 {
 /* This routine called on every clock tick. */
 
   register struct proc *rp;
   register int t, proc_nr;
+#ifndef __AVR__
   extern int pr_busy, pcount, cum_count, prev_ct;
+#endif
 
   /* To guard against race conditions, first copy 'lost_ticks' to a local
    * variable, add this to 'realtime', and then subtract it from 'lost_ticks'.
@@ -197,8 +217,10 @@ PRIVATE do_clocktick()
 	prev_ptr = bill_ptr;			/* new previous process */
 
 	/* Check if printer is hung up, and if so, restart it. */
+#ifndef __AVR__
 	if (pr_busy && pcount > 0 && cum_count == prev_ct) pr_char(); 
 	prev_ct = cum_count;	/* record # characters printed so far */
+#endif
   }
 
 }
@@ -206,7 +228,7 @@ PRIVATE do_clocktick()
 /*===========================================================================*
  *				accounting				     *
  *===========================================================================*/
-PRIVATE accounting()
+PRIVATE void accounting()
 {
 /* Update user and system accounting times.  The variable 'bill_ptr' is always
  * kept pointing to the process to charge for CPU usage.  If the CPU was in
@@ -237,5 +259,22 @@ PRIVATE init_clock()
   port_out(TIMER_MODE, SQUARE_WAVE);	/* set timer to run continuously */
   port_out(TIMER0, low_byte);		/* load timer low byte */
   port_out(TIMER0, high_byte);		/* load timer high byte */
+}
+#elif defined(__AVR__)
+PRIVATE void init_clock()
+{
+#ifndef F_CPU
+#define F_CPU 16000000UL
+#endif
+  TCCR1A = 0;
+  TCCR1B = (1 << WGM12) | (1 << CS11) | (1 << CS10);
+  OCR1A = (unsigned int)((F_CPU / 64UL / HZ) - 1UL);
+  TIMSK1 = (1 << OCIE1A);
+}
+
+ISR(TIMER1_COMPA_vect)
+{
+  int_mess.m_type = CLOCK_TICK;
+  interrupt(CLOCK, &int_mess);
 }
 #endif

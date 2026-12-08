@@ -1,0 +1,3 @@
+/kernel/*-avr.o
+/kernel/minix-avr*.elf
+/kernel/minix-avr.hex

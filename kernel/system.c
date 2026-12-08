@@ -65,17 +65,43 @@
 #include "glo.h"
 #include "proc.h"
 
+#ifdef __AVR__
+#include <avr/io.h>
+#endif
+
+PRIVATE int do_fork();
+PRIVATE int do_newmap();
+PRIVATE int do_exec();
+PRIVATE int do_xit();
+PRIVATE int do_getsp();
+PRIVATE int do_times();
+PRIVATE int do_abort();
+PRIVATE int do_sig();
+PRIVATE int do_copy();
+PUBLIC void cause_sig();
+PUBLIC void inform();
+PUBLIC int mini_send();
+PUBLIC void ready();
+PUBLIC void unready();
+PUBLIC int send();
+PUBLIC int receive();
+PUBLIC phys_bytes umap();
+PUBLIC int panic();
+PUBLIC int set_name();
+
 #define COPY_UNIT     65534L	/* max bytes to copy at once */
 
 extern phys_bytes umap();
 
 PRIVATE message m;
+#ifndef __AVR__
 PRIVATE char sig_stuff[SIG_PUSH_BYTES];	/* used to send signals to processes */
+#endif
 
 /*===========================================================================*
  *				sys_task				     *
  *===========================================================================*/
-PUBLIC sys_task()
+PUBLIC void sys_task()
 {
 /* Main entry point of sys_task.  Get the message and dispatch on type. */
 
@@ -111,6 +137,10 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_fork().  'k1' has forked.  The child is 'k2'. */
 
+#ifdef __AVR__
+  (void)m_ptr;
+  return(ENOMEM);
+#else
   register struct proc *rpc;
   register char *sptr, *dptr;	/* pointers for copying proc struct */
   int k1;			/* number of parent process */
@@ -140,6 +170,7 @@ message *m_ptr;			/* pointer to request message */
   rpc->child_utime = 0;
   rpc->child_stime = 0;
   return(OK);
+#endif
 }
 
 
@@ -151,6 +182,11 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_newmap().  Fetch the memory map from MM. */
 
+#ifdef __AVR__
+  int k = m_ptr->PROC1;
+  if (k < -NR_TASKS || k >= NR_PROCS) return(E_BAD_PROC);
+  return(OK);
+#else
   register struct proc *rp, *rsrc;
   phys_bytes src_phys, dst_phys, pn;
   vir_bytes vmm, vsys, vn;
@@ -188,6 +224,7 @@ message *m_ptr;			/* pointer to request message */
   rp->p_flags &= ~NO_MAP;
   if (old_flags != 0 && rp->p_flags == 0) ready(rp);
   return(OK);
+#endif
 }
 
 
@@ -199,6 +236,10 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_exec().  A process has done a successful EXEC. Patch it up. */
 
+#ifdef __AVR__
+  (void)m_ptr;
+  return(ENOEXEC);
+#else
   register struct proc *rp;
   int k;			/* which process */
   int *sp;			/* new sp */
@@ -212,8 +253,11 @@ message *m_ptr;			/* pointer to request message */
   rp->p_alarm = 0;		/* reset alarm timer */
   rp->p_flags &= ~RECEIVING;	/* MM does not reply to EXEC call */
   if (rp->p_flags == 0) ready(rp);
+#ifndef __AVR__
   set_name(k, sp);		/* save command string for F1 display */
+#endif
   return(OK);
+#endif
 }
 
 
@@ -240,7 +284,9 @@ message *m_ptr;			/* pointer to request message */
   rp->child_stime += rc->sys_time + rc->child_stime;
   unready(rc);
   rc->p_alarm = 0;		/* turn off alarm timer */
+#ifndef __AVR__
   set_name(proc_nr, (char *) 0);	/* disable command printing for F1 */
+#endif
 
   /* If the process being terminated happens to be queued trying to send a
    * message (i.e., the process was killed by a signal, rather than it doing an
@@ -323,7 +369,11 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_abort.  MINIX is unable to continue.  Terminate operation. */
 
+#ifdef __AVR__
+  (void)m_ptr;
+#endif
   panic("", NO_NUM);
+  return(OK);
 }
 
 
@@ -335,6 +385,10 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_sig(). Signal a process.  The stack is known to be big enough. */
 
+#ifdef __AVR__
+  (void)m_ptr;
+  return(EINVAL);
+#else
   register struct proc *rp;
   phys_bytes src_phys, dst_phys;
   vir_bytes vir_addr, sig_size, new_sp;
@@ -366,6 +420,7 @@ message *m_ptr;			/* pointer to request message */
   rp->p_sp = (int *) new_sp;
   rp->p_pcpsw.pc = sig_handler;
   return(OK);
+#endif
 }
 
 
@@ -377,6 +432,23 @@ message *m_ptr;			/* pointer to request message */
 {
 /* Handle sys_copy().  Copy data for MM or FS. */
 
+#ifdef __AVR__
+  char *src, *dst;
+  unsigned long bytes = (unsigned long)m_ptr->COPY_BYTES;
+  unsigned long i;
+
+  if (bytes == 0 || bytes > (unsigned long)(RAMEND - RAMSTART + 1))
+	return(EFAULT);
+  src = (char *)(unsigned int)m_ptr->SRC_BUFFER;
+  dst = (char *)(unsigned int)m_ptr->DST_BUFFER;
+  if ((unsigned int)src < RAMSTART || (unsigned long)(unsigned int)src + bytes > (unsigned long)RAMEND + 1)
+	return(EFAULT);
+  if ((unsigned int)dst < RAMSTART || (unsigned long)(unsigned int)dst + bytes > (unsigned long)RAMEND + 1)
+	return(EFAULT);
+  for (i = 0; i < bytes; i++)
+	dst[i] = src[i];
+  return(OK);
+#else
   int src_proc, dst_proc, src_space, dst_space;
   vir_bytes src_vir, dst_vir;
   phys_bytes src_phys, dst_phys, bytes;
@@ -404,13 +476,14 @@ message *m_ptr;			/* pointer to request message */
   if (src_phys == 0 || dst_phys == 0) return(EFAULT);
   phys_copy(src_phys, dst_phys, bytes);
   return(OK);
+#endif
 }
 
 
 /*===========================================================================*
  *				cause_sig				     * 
  *===========================================================================*/
-PUBLIC cause_sig(proc_nr, sig_nr)
+PUBLIC void cause_sig(proc_nr, sig_nr)
 int proc_nr;			/* process to be signalled */
 int sig_nr;			/* signal to be sent in range 1 - 16 */
 {
@@ -437,7 +510,7 @@ int sig_nr;			/* signal to be sent in range 1 - 16 */
 /*===========================================================================*
  *				inform					     * 
  *===========================================================================*/
-PUBLIC inform(proc_nr)
+PUBLIC void inform(proc_nr)
 int proc_nr;			/* MM_PROC_NR or FS_PROC_NR */
 {
 /* When a signal is detected by the kernel (e.g., DEL), or generated by a task
@@ -478,6 +551,14 @@ vir_bytes vir_addr;		/* virtual address in bytes within the seg */
 vir_bytes bytes;		/* # of bytes to be copied */
 {
 /* Calculate the physical memory address for a given virtual address. */
+#ifdef __AVR__
+  (void)rp;
+  (void)seg;
+  if (bytes == 0 || vir_addr < RAMSTART ||
+      (unsigned long)vir_addr + bytes > (unsigned long)RAMEND + 1)
+	return((phys_bytes)0);
+  return((phys_bytes)vir_addr);
+#else
   vir_clicks vc;		/* the virtual address in clicks */
   phys_bytes seg_base, pa;	/* intermediate variables as phys_bytes */
 
@@ -505,4 +586,5 @@ vir_bytes bytes;		/* # of bytes to be copied */
   pa = (phys_bytes) vir_addr;
   pa -= rp->p_map[seg].mem_vir << CLICK_SHIFT;
   return(seg_base + pa);
+#endif
 }

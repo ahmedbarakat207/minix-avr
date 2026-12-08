@@ -23,10 +23,47 @@
 #include "glo.h"
 #include "proc.h"
 
+#ifdef __AVR__
+#include <avr/interrupt.h>
+#include <avr/io.h>
+
+PRIVATE int mini_rec();
+PUBLIC int mini_send();
+PUBLIC void pick_proc();
+PUBLIC void ready();
+PUBLIC void unready();
+PUBLIC int sys_call();
+extern void avr_switch(int **old_sp, int *new_sp);
+extern int inform();
+
+PRIVATE unsigned char avr_irq_state;
+PRIVATE unsigned char avr_lock_depth;
+
+PUBLIC void lock()
+{
+  unsigned char state = SREG;
+  cli();
+  if (avr_lock_depth++ == 0)
+	avr_irq_state = state;
+}
+
+PUBLIC void restore()
+{
+  if (avr_lock_depth != 0 && --avr_lock_depth == 0)
+	SREG = avr_irq_state;
+}
+
+PUBLIC void unlock()
+{
+  avr_lock_depth = 0;
+  sei();
+}
+#endif
+
 /*===========================================================================*
  *				interrupt				     * 
  *===========================================================================*/
-PUBLIC interrupt(task, m_ptr)
+PUBLIC void interrupt(task, m_ptr)
 int task;			/* number of task to be started */
 message *m_ptr;			/* interrupt message to send to the task */
 {
@@ -78,6 +115,60 @@ message *m_ptr;			/* interrupt message to send to the task */
 /*===========================================================================*
  *				sys_call				     * 
  *===========================================================================*/
+#ifdef __AVR__
+PUBLIC int sys_call(function, caller, src_dest, m_ptr)
+int function;
+int caller;
+int src_dest;
+message *m_ptr;
+{
+  struct proc *rp;
+  int result;
+
+  rp = proc_addr(caller);
+  if (src_dest < -NR_TASKS || (src_dest >= NR_PROCS && src_dest != ANY))
+	return(E_BAD_SRC);
+  if (function != SEND && function != RECEIVE && function != BOTH)
+	return(E_BAD_CALL);
+  if (function != BOTH && caller >= LOW_USER)
+	return(E_NO_PERM);
+
+  result = OK;
+  if (function & SEND) {
+	result = mini_send(caller, src_dest, m_ptr);
+	if (result != OK || function == SEND)
+		goto reschedule;
+  }
+  if (function & RECEIVE)
+	result = mini_rec(caller, src_dest, m_ptr);
+
+reschedule:
+  if (proc_ptr != NIL_PROC && proc_ptr != rp)
+	avr_switch(&rp->p_sp, proc_ptr->p_sp);
+  return(result);
+}
+
+PUBLIC int send(dest, m_ptr)
+int dest;
+message *m_ptr;
+{
+  return(sys_call(SEND, cur_proc, dest, m_ptr));
+}
+
+PUBLIC int receive(src, m_ptr)
+int src;
+message *m_ptr;
+{
+  return(sys_call(RECEIVE, cur_proc, src, m_ptr));
+}
+
+PUBLIC int sendrec(src_dest, m_ptr)
+int src_dest;
+message *m_ptr;
+{
+  return(sys_call(BOTH, cur_proc, src_dest, m_ptr));
+}
+#else
 PUBLIC sys_call(function, caller, src_dest, m_ptr)
 int function;			/* SEND, RECEIVE, or BOTH */
 int caller;			/* who is making this call */
@@ -116,6 +207,7 @@ message *m_ptr;			/* pointer to message */
 	rp->p_reg[RET_REG] = n;
   }
 }
+#endif
 
 /*===========================================================================*
  *				mini_send				     * 
@@ -131,9 +223,11 @@ message *m_ptr;			/* pointer to message buffer */
  */
 
   register struct proc *caller_ptr, *dest_ptr, *next_ptr;
+#ifndef __AVR__
   vir_bytes vb;			/* message buffer pointer as vir_bytes */
   vir_clicks vlo, vhi;		/* virtual clicks containing message to send */
   vir_clicks len;		/* length of data segment in clicks */
+#endif
 
   /* User processes are only allowed to send to FS and MM.  Check for this. */
   if (caller >= LOW_USER && (dest != FS_PROC_NR && dest != MM_PROC_NR))
@@ -142,19 +236,27 @@ message *m_ptr;			/* pointer to message buffer */
   dest_ptr = proc_addr(dest);	/* pointer to destination's proc entry */
   if (dest_ptr->p_flags & P_SLOT_FREE) return(E_BAD_DEST);	/* dead dest */
 
-  /* Check for messages wrapping around top of memory or outside data seg. */
+  /* MINIX on 8086 checks messages against the sender's mapped segment.
+   * AVR tasks share one address space, so their message pointers are direct.
+   */
+#ifndef __AVR__
   len = caller_ptr->p_map[D].mem_len;
   vb = (vir_bytes) m_ptr;
   vlo = vb >> CLICK_SHIFT;	/* vir click for bottom of message */
   vhi = (vb + MESS_SIZE - 1) >> CLICK_SHIFT;	/* vir click for top of message */
   if (vhi < vlo || vhi - caller_ptr->p_map[D].mem_vir >= len)return(E_BAD_ADDR);
+#endif
 
   /* Check to see if 'dest' is blocked waiting for this message. */
   if ( (dest_ptr->p_flags & RECEIVING) &&
 		(dest_ptr->p_getfrom == ANY || dest_ptr->p_getfrom == caller) ) {
 	/* Destination is indeed waiting for this message. */
+#ifdef __AVR__
+	*dest_ptr->p_messbuf = *m_ptr;
+#else
 	cp_mess(caller, caller_ptr->p_map[D].mem_phys, m_ptr, 
 				dest_ptr->p_map[D].mem_phys, dest_ptr->p_messbuf);
+#endif
 	dest_ptr->p_flags &= ~RECEIVING;	/* deblock destination */
 	if (dest_ptr->p_flags == 0) ready(dest_ptr);
   } else {
@@ -199,13 +301,18 @@ message *m_ptr;			/* pointer to message buffer */
   caller_ptr = proc_addr(caller);	/* pointer to caller's proc structure */
 
   /* Check to see if a message from desired source is already available. */
+  prev_ptr = NIL_PROC;
   sender_ptr = caller_ptr->p_callerq;
   while (sender_ptr != NIL_PROC) {
 	sender = sender_ptr - proc - NR_TASKS;
 	if (src == ANY || src == sender) {
 		/* An acceptable message has been found. */
+#ifdef __AVR__
+		*m_ptr = *sender_ptr->p_messbuf;
+#else
 		cp_mess(sender, sender_ptr->p_map[D].mem_phys, sender_ptr->p_messbuf,
 					caller_ptr->p_map[D].mem_phys, m_ptr);
+#endif
 		sender_ptr->p_flags &= ~SENDING;	/* deblock sender */
 		if (sender_ptr->p_flags == 0) ready(sender_ptr);
 		if (sender_ptr == caller_ptr->p_callerq)
@@ -235,7 +342,7 @@ message *m_ptr;			/* pointer to message buffer */
 /*===========================================================================*
  *				pick_proc				     * 
  *===========================================================================*/
-PUBLIC pick_proc()
+PUBLIC void pick_proc()
 {
 /* Decide who to run now. */
 
@@ -271,7 +378,7 @@ PUBLIC pick_proc()
 /*===========================================================================*
  *				ready					     * 
  *===========================================================================*/
-PUBLIC ready(rp)
+PUBLIC void ready(rp)
 register struct proc *rp;	/* this process is now runnable */
 {
 /* Add 'rp' to the end of one of the queues of runnable processes. Three
@@ -302,7 +409,7 @@ register struct proc *rp;	/* this process is now runnable */
 /*===========================================================================*
  *				unready					     * 
  *===========================================================================*/
-PUBLIC unready(rp)
+PUBLIC void unready(rp)
 register struct proc *rp;	/* this process is no longer runnable */
 {
 /* A process has blocked. */
@@ -313,7 +420,10 @@ register struct proc *rp;	/* this process is no longer runnable */
   lock();			/* disable interrupts */
   r = rp - proc - NR_TASKS;
   q = (r < 0 ? TASK_Q : r < LOW_USER ? SERVER_Q : USER_Q);
-  if ( (xp = rdy_head[q]) == NIL_PROC) return;
+  if ( (xp = rdy_head[q]) == NIL_PROC) {
+	restore();
+	return;
+  }
   if (xp == rp) {
 	/* Remove head of queue */
 	rdy_head[q] = xp->p_nextready;
@@ -323,7 +433,10 @@ register struct proc *rp;	/* this process is no longer runnable */
 	 * not running by being sent a signal that kills it.
 	 */
 	while (xp->p_nextready != rp)
-		if ( (xp = xp->p_nextready) == NIL_PROC) return;
+		if ( (xp = xp->p_nextready) == NIL_PROC) {
+			restore();
+			return;
+		}
 	xp->p_nextready = xp->p_nextready->p_nextready;
 	while (xp->p_nextready != NIL_PROC) xp = xp->p_nextready;
 	rdy_tail[q] = xp;
@@ -335,7 +448,7 @@ register struct proc *rp;	/* this process is no longer runnable */
 /*===========================================================================*
  *				sched					     * 
  *===========================================================================*/
-PUBLIC sched()
+PUBLIC void sched()
 {
 /* The current process has run too long.  If another low priority (user)
  * process is runnable, put the current process on the end of the user queue,
